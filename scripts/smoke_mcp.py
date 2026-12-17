@@ -19,6 +19,8 @@ EXPECTED = {
     "want_to_read",
     "reading_status",
     "mark_read",
+    "upload_part",
+    "upload_status",
 }
 HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 

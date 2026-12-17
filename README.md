@@ -12,6 +12,10 @@ minutes later the book is on your e-reader through Kavita's OPDS catalog.
   (the upload service next to Kavita), not a shared volume.
 - Reading tools (on deck, unread, want-to-read, mark read) act as the user whose
   Kavita key the server has.
+- Reports of any size, with as many full-size images as they need: files arrive
+  in parts through `upload_part`, so no single call has to carry more than a
+  client allows (Claude's apps cap a call at 64 KB). A published report can be
+  edited in place (`update_document` with `edits`) without sending it again.
 - No database. No book content is ever returned to the model.
 
 Built for and tested against **Kavita 0.9.1** (0.9.1.4) and **File Browser
@@ -19,13 +23,15 @@ v2.63**.
 
 ## Tools
 
-All ten carry `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint` and
+All twelve carry `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint` and
 `openWorldHint` annotations.
 
 | Tool | Parameters | What it does |
 |---|---|---|
-| `add_document` | `markdown`, `title`, `author`="Claude", `collection`, `summary`, `language`="en", `scan_now` | Builds the EPUB and writes it to `Reports/<slug>/<slug>.epub`. The same title replaces the same book (Kavita keeps its series, so reading progress survives). |
-| `update_document` | `series_id`, `summary`, `collection`, `scan_now` | Rewrites a report's metadata in its EPUB. `collection` moves the book out of the collection it was published with; `""` clears a field. Reports only. |
+| `add_document` | `title`, `markdown` (or the uploaded `document.md`), `author`="Claude", `collection`, `summary`, `language`="en", `scan_now` | Builds the EPUB, with the report's uploaded images, and writes it to `Reports/<slug>/<slug>.epub`. The same title replaces the same book (Kavita keeps its series, so reading progress survives). Answers with what landed (below). |
+| `update_document` | `series_id`, `edits`, `summary`, `collection`, `scan_now` | `edits` change the report's text (and so add, move or remove images) and rebuild it; `summary` and `collection` alone rewrite only its metadata. `collection` moves the book out of the collection it was published with; `""` clears a field. Same book, progress kept. Reports only. |
+| `upload_part` | `title` or `series_id`, `file`, `part`, `parts`, `data`, `sha256` | One part of a report's image (`chart.png`) or markdown (`document.md`), as base64. Parts come in any order; the last one assembles, checks and stores the file. |
+| `upload_status` | `title` or `series_id` | The report's markdown draft and source, its images (size, sha256) and uploads still missing parts. |
 | `delete_document` | `series_id`, `confirm`, `scan_now` | Deletes a report's folder. Needs `confirm: true`. Reports only. |
 | `list_library` | `collection`, `library`, `unread_only`, `sort` (`added`/`title`/`read`), `page`, `page_size` (≤ 100) | Compact rows across all your libraries, with `total` and `next_page`. |
 | `search` | `query`, `limit` | Title search (Kavita doesn't search summaries). |
@@ -38,9 +44,56 @@ All ten carry `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint` and
 A row is `{series_id, title, author, library, added, word_count, pages,
 read_status, progress_pct}`.
 
-**Images:** only embedded raster images as `data:` URIs (PNG, JPEG, GIF, WebP;
-up to `MAX_IMAGE_BYTES` each). Any other image (a URL, a path, SVG) becomes its alt
-text; pandoc runs with `--sandbox`, so it never fetches or reads anything else.
+**Images:** PNG, JPEG, GIF and WebP, at full size. Upload each with `upload_part`
+under the report's title and show it with `![caption](chart.png)` (or
+`images/chart.png`). A name the markdown shows that wasn't uploaded is an error,
+and nothing is published. Small images can also be `data:` URIs inside the
+markdown. Any other image (a URL, a path, SVG) becomes its alt text; pandoc runs
+with `--sandbox` and never reads or fetches a file: it sees a placeholder for each
+uploaded image, and kavita-mcp streams the real file into the finished EPUB
+(stored, not recompressed).
+
+**Uploading in parts.** An agent whose calls are capped (64 KB in Claude's apps)
+sends a file like this, from its sandbox:
+
+```bash
+sha256sum chart.png
+base64 -w0 chart.png | split -b 48000 -d -a 4 - chart.png.part.
+```
+
+then one `upload_part` call per part file (`chart.png.part.0000` is part 1), with
+`data` filled from that file rather than retyped, `parts` the number of part
+files and `sha256` on any one of them. Parts may arrive in any order and in
+parallel; a part sent again replaces itself. When the last part arrives the file
+is decoded, its sha256 checked, an image's first bytes checked against its
+extension, and it is stored; the answer says `complete: true` with its size and
+sha256. A bad file is refused with a reason and its parts discarded. Long markdown
+goes the same way as `document.md`; `add_document` without `markdown` then uses it.
+
+**Where it lands.** `add_document` and `update_document` (with edits) answer with
+the markdown's size and sha256, every image placed (`name`, `bytes`, `sha256` of the
+bytes written into the EPUB, `shown`: how often), `unused_images` and
+`dropped_images`, and `book`: the EPUB's size and sha256, with `verified: true`
+when File Browser's own checksum of the stored file matches.
+
+**Sources.** kavita-mcp keeps each report's markdown and images next to the
+library, outside the folders Kavita reads (`FILEBROWSER_SOURCES_DIR`):
+
+```
+.kavita-mcp/<slug>/source.md        the markdown of the published book
+.kavita-mcp/<slug>/draft.md         uploaded markdown, until add_document uses it
+.kavita-mcp/<slug>/images/<name>    uploaded images
+.kavita-mcp/<slug>/parts/...        parts on their way
+```
+
+`update_document` edits `source.md` and rebuilds the book from it: each edit is
+`old_text` (must occur exactly once) or `paragraph_starting_with` (the first
+words of exactly one paragraph, leading `*`, `_`, `#`, `>`, `-` ignored; the
+whole paragraph is replaced), with `new_text`. Edits apply in order, all or
+nothing. A report published before sources were kept has its markdown rebuilt
+from the EPUB once (pandoc; text, headings, lists, tables, code, links and images
+survive, images as `epub-file0.png`, ...). `delete_document` deletes the sources
+too.
 
 **Nothing active reaches the book.** Kavita's web reader puts book pages into the
 page without sanitising them, so the EPUB gets only passive content: raw HTML is
@@ -68,9 +121,12 @@ every scan of an empty library folder.
 | `KAVITA_REPORTS_PATH` | `/reports` | The Reports library's folder as Kavita sees it |
 | `FILEBROWSER_URL` | `http://kavita-upload:8080` | File Browser, with its login method `noauth` |
 | `FILEBROWSER_REPORTS_DIR` | `/Reports` | The same folder as File Browser sees it |
+| `FILEBROWSER_SOURCES_DIR` | `/.kavita-mcp` | Reports' markdown, images and uploads; a folder File Browser serves and Kavita doesn't read |
 | `SCAN_TIMEOUT_SECONDS` | `60` | How long `scan_now` waits for Kavita |
-| `MAX_MARKDOWN_BYTES` | `2097152` | Cap on `markdown` (including data URIs) |
-| `MAX_IMAGE_BYTES` | `1048576` | Cap on each embedded image |
+| `MAX_MARKDOWN_BYTES` | `2097152` | Cap on the markdown (including data URIs); pandoc's memory grows with it |
+| `MAX_IMAGE_BYTES` | `33554432` | Cap on each image, uploaded or embedded |
+| `MAX_PART_BYTES` | `8388608` | Cap on one `upload_part` call's `data` |
+| `MAX_BOOK_BYTES` | `134217728` | Cap on a book's markdown plus uploaded images |
 | `KAVITA_MCP_TRANSPORT` | `streamable-http` | or `stdio` |
 | `KAVITA_MCP_HOST`, `KAVITA_MCP_PORT` | `0.0.0.0`, `8000` | The endpoint is `/mcp` |
 
@@ -81,6 +137,13 @@ false).
 
 The image is `ghcr.io/jprintz/kavita-mcp:<version>` (amd64 and arm64). It needs a
 writable `/tmp` (pandoc); everything else can be read-only.
+
+**Memory**, measured with pandoc 3.11: Python stays near 120 MiB; pandoc needs
+about 130 MiB for a 200 KB markdown and 430 MiB at the 2 MiB cap (images never
+reach it); and the finished EPUB sits in `/tmp` while it is uploaded, which is
+memory in a read-only container. A 121 MiB, 60-image book built and published
+with Python peaking at 82 MiB. Size the memory limit as pandoc for the largest
+markdown + `MAX_BOOK_BYTES` + 120 MiB (768 MiB covers the defaults).
 
 The layout it expects: one folder that File Browser serves, with a `Books/` and a
 `Reports/` folder inside, and Kavita mounting `Reports/` (read-only is enough) as
@@ -174,6 +237,12 @@ integration tests pin most of it.
     (`bypassSecurityTrustHtml`), so anything active in an EPUB would run in the
     reader's session; see "Nothing active reaches the book" above.
 
+11. **Large EPUBs with stored images** (a 127 MB book of 60 images, entries
+    stored rather than deflated) import and read like any other; editing a
+    report's text and rebuilding it keeps the series and the reading progress.
+12. **File Browser** answers `GET /api/resources/<path>?checksum=sha256` with
+    `{"checksums": {"sha256": …}}`, which kavita-mcp uses to check what it stored.
+
 Also found: Kavita cuts titles with a volume marker ("Report v2 Final" becomes
 series "Report", volume 2) and merges every such book into one series. For those
 titles the EPUB names its series explicitly (`calibre:series` = the title, with
@@ -191,7 +260,8 @@ make throwaway-down
 
 `scripts/throwaway.sh` starts Kavita 0.9.1 and File Browser laid out like the
 deployment above, creates an admin, both libraries, a non-admin user and their
-keys (in `.throwaway/env`, git-ignored). `scripts/record_fixtures.py` re-records the
+keys (in `.throwaway/env`, git-ignored). `KAVITA_IMAGE` picks another Kavita image
+(e.g. `docker.io/jvmilazz0/kavita:0.9.1` where GHCR is out of reach). `scripts/record_fixtures.py` re-records the
 Kavita responses the unit tests use. `uv run pytest -m watch` checks folder
 watching on its own (about 7 minutes). In CI the integration workflow runs only when
 started by hand.

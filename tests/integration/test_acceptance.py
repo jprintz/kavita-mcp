@@ -190,8 +190,11 @@ async def test_traversal_titles_stay_inside(env):
         token = (await fb.post("/api/login", content=b"{}")).text
         root = (await fb.get("/api/resources/", headers={"X-Auth": token})).json()
         reports = (await fb.get("/api/resources/Reports/", headers={"X-Auth": token})).json()
-    assert {i["name"] for i in root["items"]} == {"Books", "Reports"}
+        sources = (await fb.get("/api/resources/.kavita-mcp/", headers={"X-Auth": token})).json()
+    # .kavita-mcp: each report's markdown and images, outside Kavita's folders.
+    assert {i["name"] for i in root["items"]} == {"Books", "Reports", ".kavita-mcp"}
     assert {"x", "etc-passwd"} <= {i["name"] for i in reports["items"]}
+    assert {"x", "etc-passwd"} <= {i["name"] for i in sources["items"]}
 
 
 async def test_symlinked_report_folder_not_followed(env):
@@ -218,7 +221,7 @@ async def test_non_admin_key_scan_now(env, unique):
     assert "admin" in result["note"]
     async with Client(env["KAVITA_MCP_READER_URL"]) as client:
         tools = (await client.list_tools()).tools
-    assert len(tools) == 10
+    assert len(tools) == 12
 
 
 async def test_volume_title_keeps_full_name(env, kavita, unique):

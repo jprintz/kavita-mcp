@@ -14,8 +14,11 @@ def test_defaults():
     assert s.filebrowser_url == "http://kavita-upload:8080"
     assert s.filebrowser_reports_dir == "/Reports"
     assert s.scan_timeout_seconds == 60
+    assert s.filebrowser_sources_dir == "/.kavita-mcp"
     assert s.max_markdown_bytes == 2 * 1024 * 1024
-    assert s.max_image_bytes == 1024 * 1024
+    assert s.max_image_bytes == 32 * 1024 * 1024
+    assert s.max_part_bytes == 8 * 1024 * 1024
+    assert s.max_book_bytes == 128 * 1024 * 1024
     assert (s.transport, s.host, s.port) == ("streamable-http", "0.0.0.0", 8000)
     assert s.kavita_public_url is None
 

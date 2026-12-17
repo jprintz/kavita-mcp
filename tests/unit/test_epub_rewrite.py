@@ -84,3 +84,16 @@ def test_not_an_epub():
 @pytest.mark.epubcheck
 def test_rewritten_epub_valid(epubcheck):
     epubcheck(rewrite_metadata(SAMPLE, summary="New", collection="Research & more"))
+
+
+def test_rewrite_to_a_file_matches_in_memory(tmp_path):
+    src = tmp_path / "in.epub"
+    src.write_bytes(SAMPLE)
+    out = tmp_path / "out.epub"
+    assert rewrite_metadata(src, summary="New", collection=None, out=out) is None
+    in_memory = rewrite_metadata(SAMPLE, summary="New", collection=None)
+    with zipfile.ZipFile(out) as a, zipfile.ZipFile(io.BytesIO(in_memory)) as b:
+        assert a.namelist() == b.namelist()
+        assert all(a.read(n) == b.read(n) for n in a.namelist())
+        assert a.infolist()[0].compress_type == zipfile.ZIP_STORED
+    assert read_info(out.read_bytes()).summary == "New"

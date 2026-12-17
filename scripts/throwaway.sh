@@ -13,7 +13,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-KAVITA_IMAGE=ghcr.io/kareadita/kavita:0.9.1
+KAVITA_IMAGE=${KAVITA_IMAGE:-ghcr.io/kareadita/kavita:0.9.1}
 FILEBROWSER_IMAGE=docker.io/filebrowser/filebrowser:v2.63.23
 HELPER_IMAGE=docker.io/library/alpine:3.22
 NET=kmcp-it

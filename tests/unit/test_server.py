@@ -21,8 +21,17 @@ EXPECTED = {
     "want_to_read",
     "reading_status",
     "mark_read",
+    "upload_part",
+    "upload_status",
 }
-READ_ONLY = {"list_library", "search", "get_document", "list_collections", "reading_status"}
+READ_ONLY = {
+    "list_library",
+    "search",
+    "get_document",
+    "list_collections",
+    "reading_status",
+    "upload_status",
+}
 DESTRUCTIVE = {"add_document", "update_document", "delete_document", "want_to_read", "mark_read"}
 
 
@@ -123,3 +132,54 @@ async def test_healthz():
         r = await http.get("/healthz")
     assert r.status_code == 200
     assert r.json() == {"kavita": True, "library": True, "upload": True}
+
+
+async def test_upload_then_publish_through_the_tools():
+    import base64
+    import hashlib
+
+    from tests.images import png
+
+    server, files = make()
+    image = png(64, 64, noise=True)
+    text = base64.b64encode(image).decode()
+    parts = [text[i : i + 4000] for i in range(0, len(text), 4000)]
+    sha = hashlib.sha256(image).hexdigest()
+    async with Client(server) as client:
+        for i, part in enumerate(parts, start=1):
+            r = payload(
+                await client.call_tool(
+                    "upload_part",
+                    {
+                        "title": "Q3 Report",
+                        "file": "layers.png",
+                        "part": i,
+                        "parts": len(parts),
+                        "data": part,
+                        "sha256": sha,
+                    },
+                )
+            )
+        assert r["complete"] and r["sha256"] == sha and r["slug"] == "q3-report"
+        status = payload(await client.call_tool("upload_status", {"title": "Q3 Report"}))
+        assert status["images"] == [{"name": "layers.png", "bytes": len(image), "sha256": sha}]
+        md = base64.b64encode(b"# Q3\n\n![Layers](layers.png)\n").decode()
+        payload(
+            await client.call_tool(
+                "upload_part",
+                {"title": "Q3 Report", "file": "document.md", "part": 1, "parts": 1, "data": md},
+            )
+        )
+        out = payload(await client.call_tool("add_document", {"title": "Q3 Report"}))
+    assert out["images"] == [{"name": "layers.png", "bytes": len(image), "sha256": sha, "shown": 1}]
+    assert out["markdown"]["from"] == "uploaded draft"
+    assert out["book"]["verified"] is True
+
+
+async def test_upload_part_needs_one_report():
+    server, _ = make()
+    async with Client(server) as client:
+        r = await client.call_tool(
+            "upload_part", {"file": "a.png", "part": 1, "parts": 1, "data": "AAAA"}
+        )
+    assert r.is_error and "exactly one of title and series_id" in r.content[0].text
