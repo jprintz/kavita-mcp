@@ -1,5 +1,10 @@
 """In-memory stand-ins for Kavita and File Browser, for tool-level tests."""
 
+import hashlib
+from contextlib import contextmanager
+from pathlib import Path
+
+from kavita_mcp.images import ImageFile
 from kavita_mcp.kavita import KavitaNotFound
 
 REPORTS_ID = 2
@@ -29,6 +34,38 @@ class FakeFiles:
 
     async def list_dir(self, path: str) -> list[str]:
         return sorted({p[len(path) :].split("/")[0] for p in self.files if p.startswith(path)})
+
+    async def list_items(self, path: str, *, missing_ok: bool = False) -> list[dict]:
+        names = await self.list_dir(path)
+        if not names and not missing_ok:
+            raise KeyError(path)
+        out = []
+        for n in names:
+            full = path + n
+            is_dir = full not in self.files
+            out.append({"name": n, "size": 0 if is_dir else len(self.files[full]), "isDir": is_dir})
+        return out
+
+    async def upload_file(self, path: str, local: Path) -> None:
+        self.files[path] = local.read_bytes()
+
+    async def download_file(self, path: str, local: Path) -> str:
+        local.write_bytes(self.files[path])
+        return hashlib.sha256(self.files[path]).hexdigest()
+
+    def image_file(self, path: str, size: int) -> ImageFile:
+        data = self.files[path]
+
+        @contextmanager
+        def chunks():
+            yield iter([data[i : i + 1000] for i in range(0, len(data), 1000)])
+
+        return ImageFile(size=size, chunks=chunks)
+
+    async def sha256(self, path: str) -> str | None:
+        if path not in self.files:
+            return None
+        return hashlib.sha256(self.files[path]).hexdigest()
 
 
 class FakeKavita:

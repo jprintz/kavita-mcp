@@ -7,18 +7,31 @@ or right away with scan_now.
 """
 
 import asyncio
+import hashlib
+import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 from kavita_mcp.config import Settings
-from kavita_mcp.epub import KEEP, DocumentMeta, build_epub, read_info, rewrite_metadata
+from kavita_mcp.edits import Edit, EditFailed, apply_edits
+from kavita_mcp.epub import (
+    KEEP,
+    BuildReport,
+    DocumentMeta,
+    build_book,
+    read_info,
+    recover_source,
+    rewrite_metadata,
+)
 from kavita_mcp.errors import KavitaMcpError
 from kavita_mcp.filebrowser import FileBrowserClient
 from kavita_mcp.kavita import KavitaClient, KavitaError, KavitaForbidden, KavitaNotFound
 from kavita_mcp.rows import series_url
 from kavita_mcp.slug import InvalidTitle, locate, slug_from_kavita_folder, slugify
+from kavita_mcp.sources import Caps, Sources
 
 MAX_TITLE = 200
 WATCHER_NOTE = "Kavita's folder watcher picks it up in about 6 minutes."
@@ -47,6 +60,42 @@ class NothingToChange(KavitaMcpError, ValueError):
     pass
 
 
+class NoMarkdown(KavitaMcpError, ValueError):
+    pass
+
+
+class BookTooLarge(KavitaMcpError, ValueError):
+    pass
+
+
+class UploadMismatch(KavitaMcpError):
+    pass
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# Recovered images get this prefix, so they never collide with uploaded names.
+RECOVERED_PREFIX = "epub-"
+RECOVERED_NOTE = (
+    "This report was published before kavita-mcp kept sources, so its markdown was rebuilt "
+    "from the EPUB: text, headings, lists, tables, code, links and images survive, but "
+    "formatting may differ from what was published (e.g. escaping, table layout), so prefer "
+    "paragraph_starting_with to old_text. Its images are kept as "
+    f"{RECOVERED_PREFIX}file0.png, {RECOVERED_PREFIX}file1.png, ..."
+)
+
+
+def _text_info(text: str, source: str) -> dict:
+    data = text.encode("utf-8")
+    return {"from": source, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
 def _clean(text: str | None) -> str | None:
     text = (text or "").strip()
     return text or None
@@ -59,7 +108,8 @@ class Publisher:
         kavita: KavitaClient,
         files: FileBrowserClient,
         *,
-        build: Callable[..., bytes] = build_epub,
+        build: Callable[..., BuildReport] = build_book,
+        recover: Callable[..., tuple[str, dict[str, bytes]]] = recover_source,
         today: Callable[[], date] = date.today,
         poll_interval: float = 1.0,
         rescan_interval: float = 5.0,
@@ -68,6 +118,16 @@ class Publisher:
         self._kavita = kavita
         self._files = files
         self._build = build
+        self._recover = recover
+        self.sources = Sources(
+            files,
+            settings.filebrowser_sources_dir,
+            Caps(
+                max_part_bytes=settings.max_part_bytes,
+                max_image_bytes=settings.max_image_bytes,
+                max_markdown_bytes=settings.max_markdown_bytes,
+            ),
+        )
         self._today = today
         self._poll = poll_interval
         self._rescan = rescan_interval
@@ -193,10 +253,72 @@ class Publisher:
             )
         return "Kavita is re-reading it now; the change shows within seconds."
 
+    def slug_for(self, title: str) -> str:
+        title = title.strip()
+        if not title or len(title) > MAX_TITLE:
+            raise InvalidTitle(f"The title must be 1 to {MAX_TITLE} characters")
+        return self._locate(slugify(title)).slug
+
+    async def slug_of(self, series_id: int) -> str:
+        _, loc = await self._managed(series_id)
+        return loc.slug
+
+    async def _build_book(
+        self, loc, markdown: str, meta: DocumentMeta, work: Path
+    ) -> tuple[Path, dict]:
+        """Build the EPUB with the report's uploaded images into work; nothing is
+        written to the library yet. Returns the file and what the build placed."""
+        sizes = await self.sources.images(loc.slug)
+        total = sum(sizes.values()) + len(markdown.encode("utf-8"))
+        if total > self._s.max_book_bytes:
+            raise BookTooLarge(
+                f"The markdown and the report's uploaded images add up to {total} bytes; the "
+                f"limit is {self._s.max_book_bytes} bytes (MAX_BOOK_BYTES)"
+            )
+        images = await self.sources.image_files(loc.slug)
+        out = work / "book.epub"
+        report = await asyncio.to_thread(
+            self._build,
+            markdown,
+            meta,
+            out,
+            images=images,
+            max_markdown_bytes=self._s.max_markdown_bytes,
+            max_image_bytes=self._s.max_image_bytes,
+        )
+        details: dict = {
+            "images": [
+                {
+                    "name": n,
+                    "bytes": sizes.get(n),
+                    "sha256": report.placed.get(n),
+                    "shown": report.used[n],
+                }
+                for n in sorted(report.used)
+            ]
+        }
+        if unused := sorted(set(sizes) - set(report.used)):
+            details["unused_images"] = unused
+        if report.dropped:
+            details["dropped_images"] = report.dropped[:20]
+        return out, details
+
+    async def _store_book(self, loc, out: Path) -> dict:
+        """Write the built EPUB and check, by File Browser's checksum, that it landed."""
+        sha = await asyncio.to_thread(_sha256, out)
+        await self._files.upload_file(loc.fb_file, out)
+        stored = await self._files.sha256(loc.fb_file)
+        if stored is not None and stored != sha:
+            raise UploadMismatch(
+                f"The upload service stored the book with sha256 {stored}, not {sha}: "
+                "publish it again"
+            )
+        return {"bytes": out.stat().st_size, "sha256": sha, "verified": stored == sha}
+
     async def add(
         self,
         *,
-        markdown: str,
+        markdown: str | None,
         title: str,
         author: str = "Claude",
         collection: str | None = None,
@@ -205,9 +327,7 @@ class Publisher:
         scan_now: bool = False,
     ) -> dict:
         title = title.strip()
-        if not title or len(title) > MAX_TITLE:
-            raise InvalidTitle(f"The title must be 1 to {MAX_TITLE} characters")
-        loc = self._locate(slugify(title))
+        loc = self._locate(self.slug_for(title))
         meta = DocumentMeta(
             title=title,
             author=_clean(author) or "Claude",
@@ -217,16 +337,23 @@ class Publisher:
             collection=_clean(collection),
             slug=loc.slug,
         )
+        draft = self.sources.draft_path(loc.slug)
         async with self._locks[loc.slug]:
+            from_draft = markdown is None
+            if from_draft:
+                if not await self.sources.exists(draft):
+                    raise NoMarkdown(
+                        "Give the markdown, or upload it first with upload_part "
+                        '(file "document.md") under this title'
+                    )
+                markdown = await self.sources.read_text(draft)
             existed = await self._files.exists(loc.fb_file)
-            epub = await asyncio.to_thread(
-                self._build,
-                markdown,
-                meta,
-                max_markdown_bytes=self._s.max_markdown_bytes,
-                max_image_bytes=self._s.max_image_bytes,
-            )
-            await self._files.upload(loc.fb_file, epub)
+            with tempfile.TemporaryDirectory() as tmp:
+                out, details = await self._build_book(loc, markdown, meta, Path(tmp))
+                details["book"] = await self._store_book(loc, out)
+            await self.sources.write_text(self.sources.source_path(loc.slug), markdown)
+            if from_draft:
+                await self.sources.delete_file(draft)
             series = None
             if existed:
                 try:
@@ -246,40 +373,106 @@ class Publisher:
             "series_id": series["id"] if series else None,
             "url": self._url(series),
             "collection": meta.collection,
+            "markdown": _text_info(markdown, "uploaded draft" if from_draft else "argument"),
+            **details,
             "note": note,
         }
 
     async def update(
-        self, series_id: int, *, summary=KEEP, collection=KEEP, scan_now: bool = False
+        self,
+        series_id: int,
+        *,
+        summary=KEEP,
+        collection=KEEP,
+        edits: list[Edit] | None = None,
+        scan_now: bool = False,
     ) -> dict:
-        if summary is KEEP and collection is KEEP:
-            raise NothingToChange("Give a summary or a collection to change")
+        if summary is KEEP and collection is KEEP and edits is None:
+            raise NothingToChange("Give edits, a summary or a collection to change")
         series, loc = await self._managed(series_id)
         summary = summary if summary is KEEP else _clean(summary)
         collection = collection if collection is KEEP else _clean(collection)
+        extra: dict = {}
         async with self._locks[loc.slug]:
-            data = await self._files.download(loc.fb_file)
-            old = read_info(data)
-            new = rewrite_metadata(data, summary=summary, collection=collection)
-            # Kavita first: if it fails, the EPUB still names the old collection,
-            # so a retry removes the book from it again.
-            if collection is not KEEP:
-                if old.collection and (
-                    collection is None or old.collection.casefold() != collection.casefold()
-                ):
-                    await self._kavita.remove_from_collection(series_id, old.collection)
-                if collection:
-                    await self._kavita.add_to_collection(series_id, collection)
-            await self._files.upload(loc.fb_file, new)
-        info = read_info(new)
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                current = work / "current.epub"
+                await self._files.download_file(loc.fb_file, current)
+                old = read_info(current)
+                if edits is not None:
+                    markdown, recovered = await self._source(loc.slug, current)
+                    try:
+                        markdown, results = apply_edits(markdown, edits)
+                    except EditFailed as e:
+                        if recovered:
+                            raise EditFailed(f"{e} {RECOVERED_NOTE}") from None
+                        raise
+                    meta = DocumentMeta(
+                        title=old.title,
+                        author=old.author or "Claude",
+                        language=old.language or "en",
+                        date=old.date or self._today().isoformat(),
+                        summary=old.summary if summary is KEEP else summary,
+                        collection=old.collection if collection is KEEP else collection,
+                        slug=loc.slug,
+                    )
+                    current.unlink()  # /tmp is memory: one copy of the book at a time
+                    build_dir = work / "build"
+                    build_dir.mkdir()
+                    out, details = await self._build_book(loc, markdown, meta, build_dir)
+                    await self._sync_collection(series_id, old.collection, collection)
+                    details["book"] = await self._store_book(loc, out)
+                    await self.sources.write_text(self.sources.source_path(loc.slug), markdown)
+                    extra = {
+                        "edits": results,
+                        "markdown": _text_info(markdown, "source"),
+                        **details,
+                    }
+                    if recovered:
+                        extra["recovered_source"] = RECOVERED_NOTE
+                    info = read_info(out)
+                else:
+                    new = work / "new.epub"
+                    await asyncio.to_thread(
+                        rewrite_metadata, current, summary=summary, collection=collection, out=new
+                    )
+                    current.unlink()
+                    await self._sync_collection(series_id, old.collection, collection)
+                    await self._files.upload_file(loc.fb_file, new)
+                    info = read_info(new)
         note = await self._reread(series, scan_now)
         return {
             "series_id": series_id,
             "slug": loc.slug,
             "summary": info.summary,
             "collection": info.collection,
+            **extra,
             "note": note,
         }
+
+    async def _sync_collection(self, series_id: int, old: str | None, new) -> None:
+        """Kavita first: if it fails, the EPUB still names the old collection, so a
+        retry removes the book from it again."""
+        if new is KEEP:
+            return
+        if old and (new is None or old.casefold() != new.casefold()):
+            await self._kavita.remove_from_collection(series_id, old)
+        if new:
+            await self._kavita.add_to_collection(series_id, new)
+
+    async def _source(self, slug: str, epub: Path) -> tuple[str, bool]:
+        """The report's markdown: its kept source, or else rebuilt from the EPUB
+        (a report published before sources were kept), images stored with it."""
+        path = self.sources.source_path(slug)
+        if await self.sources.exists(path):
+            return await self.sources.read_text(path), False
+        markdown, images = await asyncio.to_thread(self._recover, epub)
+        for name, data in images.items():
+            new = RECOVERED_PREFIX + name
+            markdown = markdown.replace(f"]({name})", f"]({new})")
+            await self.sources.put_image(slug, new, data)
+        await self.sources.write_text(path, markdown)
+        return markdown, True
 
     async def delete(self, series_id: int, *, confirm: bool, scan_now: bool = False) -> dict:
         if confirm is not True:
@@ -295,6 +488,7 @@ class Publisher:
             if not await self._files.exists(keep):
                 await self._files.upload(keep, KEEP_TEXT)
             await self._files.delete(loc.fb_dir)
+            await self.sources.delete(loc.slug)
             others = [n for n in await self._files.list_dir(reports_dir) if not n.startswith(".")]
         if not others:
             note = await self._delete_last(series_id)

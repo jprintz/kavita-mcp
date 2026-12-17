@@ -1,3 +1,5 @@
+import hashlib
+
 import httpx
 import pytest
 
@@ -44,13 +46,26 @@ class FakeFileBrowser:
             for k in hit:
                 del self.files[k]
             return httpx.Response(204) if hit else httpx.Response(404)
+        if request.method == "GET" and request.url.params.get("checksum") == "sha256":
+            if name not in self.files:
+                return httpx.Response(404)
+            digest = hashlib.sha256(self.files[name]).hexdigest()
+            return httpx.Response(200, json={"name": name, "checksums": {"sha256": digest}})
         if request.method == "GET":
             children = sorted(
                 {k[len(name) :].split("/")[0] for k in self.files if k.startswith(name)}
             )
             if not children and name not in self.files:
                 return httpx.Response(404)
-            return httpx.Response(200, json={"items": [{"name": c} for c in children]})
+            items = [
+                {
+                    "name": c,
+                    "size": len(self.files.get(name + c, b"")),
+                    "isDir": name + c not in self.files,
+                }
+                for c in children
+            ]
+            return httpx.Response(200, json={"items": items})
         return httpx.Response(405)
 
 
@@ -140,3 +155,37 @@ async def test_server_error_raises():
     )
     with pytest.raises(UploadServiceError):
         await client.upload("/Reports/x/x.epub", b"x")
+
+
+async def test_upload_and_download_files_stream(tmp_path):
+    client, fake = make()
+    local = tmp_path / "book.epub"
+    local.write_bytes(b"x" * 3_000_000)
+    await client.upload_file("/Reports/big/big.epub", local)
+    assert fake.files["/Reports/big/big.epub"] == local.read_bytes()
+    back = tmp_path / "back.epub"
+    sha = await client.download_file("/Reports/big/big.epub", back)
+    assert back.read_bytes() == local.read_bytes()
+    assert sha == hashlib.sha256(local.read_bytes()).hexdigest()
+
+
+async def test_upload_file_logs_in_again_on_401(tmp_path):
+    client, fake = make()
+    await client.upload("/a", b"1")
+    fake.valid.clear()
+    local = tmp_path / "f"
+    local.write_bytes(b"data")
+    await client.upload_file("/b", local)
+    assert fake.files["/b"] == b"data" and fake.logins == 2
+
+
+async def test_sha256_and_list_items():
+    client, _ = make()
+    await client.upload("/s/r/images/a.png", b"abc")
+    assert await client.sha256("/s/r/images/a.png") == hashlib.sha256(b"abc").hexdigest()
+    assert await client.sha256("/s/r/images/none.png") is None
+    assert await client.list_items("/s/r/images/") == [{"name": "a.png", "size": 3, "isDir": False}]
+    assert (
+        await client.list_items("/s/r/images/")
+        and await client.list_items("/nothing/", missing_ok=True) == []
+    )

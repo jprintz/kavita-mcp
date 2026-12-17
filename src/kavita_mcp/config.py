@@ -19,9 +19,14 @@ class Settings:
     kavita_reports_path: str
     filebrowser_url: str
     filebrowser_reports_dir: str
+    # Each report's markdown and images, and uploads on their way: a folder File
+    # Browser serves that Kavita doesn't read.
+    filebrowser_sources_dir: str
     scan_timeout_seconds: float
     max_markdown_bytes: int
     max_image_bytes: int
+    max_part_bytes: int
+    max_book_bytes: int
     transport: str
     host: str
     port: int
@@ -39,9 +44,12 @@ class Settings:
             kavita_reports_path=env.get("KAVITA_REPORTS_PATH", "/reports").rstrip("/"),
             filebrowser_url=env.get("FILEBROWSER_URL", "http://kavita-upload:8080").rstrip("/"),
             filebrowser_reports_dir=env.get("FILEBROWSER_REPORTS_DIR", "/Reports").rstrip("/"),
+            filebrowser_sources_dir=env.get("FILEBROWSER_SOURCES_DIR", "/.kavita-mcp").rstrip("/"),
             scan_timeout_seconds=_number(env, "SCAN_TIMEOUT_SECONDS", 60, float),
             max_markdown_bytes=_number(env, "MAX_MARKDOWN_BYTES", 2 * MIB, int),
-            max_image_bytes=_number(env, "MAX_IMAGE_BYTES", MIB, int),
+            max_image_bytes=_number(env, "MAX_IMAGE_BYTES", 32 * MIB, int),
+            max_part_bytes=_number(env, "MAX_PART_BYTES", 8 * MIB, int),
+            max_book_bytes=_number(env, "MAX_BOOK_BYTES", 128 * MIB, int),
             transport=env.get("KAVITA_MCP_TRANSPORT", "streamable-http"),
             host=env.get("KAVITA_MCP_HOST", "0.0.0.0"),
             port=_number(env, "KAVITA_MCP_PORT", 8000, int),
